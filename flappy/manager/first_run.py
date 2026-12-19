@@ -62,7 +62,8 @@ def setup():
         item['id'] = f'found-{number}'
     revision = config.load_config()['revision']
     try:
-        config.save_config(dict(interfaces=entries, revision=revision))
+        # Control and rules work straight away. Publishing to Home Assistant stays a choice.
+        config.save_config(dict(interfaces=entries, engine_enabled=True, revision=revision))
     except (ValueError, RuntimeError, OSError) as exc:
         log.warning('Could not save the interfaces that were found: %s', exc)
         return False

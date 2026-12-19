@@ -4,7 +4,7 @@ slug: flappy
 description: >
   KNX failover, telegram diagnostics, ETS import and a KNX engine that keeps
   running while Home Assistant restarts. Configure everything through Open Web UI.
-version: "5.0.0"
+version: "5.0.1"
 homeassistant: "2024.1.0"
 arch:
   - aarch64

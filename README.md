@@ -74,6 +74,14 @@ Rules run inside the add-on, next to the bus: when a write arrives on an address
 
 Install and start the add-on. On a fresh install it searches the network and USB and adds every KNX interface it finds, lowest IP address first; change the order under Interfaces. It keeps looking every minute until it finds one, and never changes a configuration you have saved. KNX IP Secure passwords still have to be typed in.
 
+## Standalone: no Home Assistant integration needed
+
+Open **Control**. Three steps are listed until they are done: an interface (found automatically on a fresh install), your devices (import the `.knxproj`, or add group addresses by hand) and control switched on. Then rooms and devices are operated straight from Flappy, with live state: on/off, dimming, blinds, target temperature and sensor values. No MQTT broker and no KNX integration.
+
+To also have them in Home Assistant, install the Mosquitto broker and choose **Also show in Home Assistant**.
+
+Without an ETS project, click any address under **Group addresses** to name it, set what its value means, or turn it into a device. Devices still have to be commissioned (their group addresses assigned) with ETS beforehand.
+
 ## Using the web page
 
 - Entity, rule, interface and settings changes confirm on screen. Removing an interface, deleting a rule and switching entities off offer **Undo**.

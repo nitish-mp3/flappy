@@ -14,7 +14,8 @@ DEFAULTS = dict(frontend_protocol='udp', listen_port=3671, health_check_interval
                 health_check_fall=2, health_check_rise=2, connection_timeout=1,
                 failback_mode='auto', failback_delay_seconds=30, max_sessions=8,
                 session_timeout=120, drain_timeout_seconds=5, log_level='info',
-                notify_on_failover=False, engine_enabled=False, suppress_loops=False)
+                notify_on_failover=False, engine_enabled=False, mqtt_publish=False,
+                suppress_loops=False)
 
 
 def atomic_write(path, text, durable=True):
@@ -74,7 +75,7 @@ def load_config():
 def validate(cfg):
     if cfg.get('schema_version', 1) != 1:
         raise ValueError('Unsupported configuration schema version')
-    for flag in ('notify_on_failover', 'engine_enabled', 'suppress_loops'):
+    for flag in ('notify_on_failover', 'engine_enabled', 'mqtt_publish', 'suppress_loops'):
         if type(cfg.setdefault(flag, False)) is not bool:
             raise ValueError(f'{flag} must be true or false')
     def number(obj, key, lo, hi, default):

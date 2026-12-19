@@ -71,9 +71,46 @@ def manual_entity(spec):
                 confidence='manual', enabled=True, edited=True)
 
 
+def all_names(data):
+    """ETS names, overridden by the ones typed in by hand."""
+    typed = {a: label['name'] for a, label in data.get('labels', {}).items() if label.get('name')}
+    return {**data.get('names', {}), **typed}
+
+
 def _ets_names():
     from flappy.ets.importer import load
-    return load().get('names', {})
+    return all_names(load())
+
+
+def control_command(entity, key, value):
+    """(group address, payload text) for one button or slider of a device."""
+    from flappy.engine.bridge import encode, payload_bytes
+    if key not in ('switch', 'brightness', 'move', 'stop', 'position', 'setpoint'):
+        raise ValueError('This cannot be controlled')
+    address = entity['addresses'].get(key)
+    if not address:
+        raise ValueError(f'This device has no {key} address')
+    try:
+        return address, payload_bytes(encode(entity.get('dpt', {}).get(key), key, str(value)))
+    except KeyError as exc:
+        raise ValueError(f'Unknown command {value!r}') from exc
+
+
+def send_to_engine(address, payload, port=None):
+    """Hands a command to the engine and waits to hear that it went out."""
+    from flappy.engine.service import CONTROL_PORT
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as link:
+        link.settimeout(1.5)
+        try:
+            link.connect(('127.0.0.1', port or CONTROL_PORT))
+            link.send(json.dumps(dict(address=address, payload=payload)).encode())
+            answer = link.recv(16)
+        except OSError as exc:
+            raise ValueError('Control is still starting. Try again in a few seconds.') from exc
+    if answer == b'nobus':
+        raise ValueError('No connection to the KNX bus, so nothing was sent.')
+    if answer != b'ok':
+        raise ValueError('The command could not be sent. Try again.')
 
 
 def _rules():
@@ -189,6 +226,7 @@ class APIHandler(http.server.BaseHTTPRequestHandler):
                   '/api/entities': lambda: self._api_set_entities(body),
                   '/api/rules': lambda: self._api_set_rules(body),
                   '/api/export': lambda: self._api_export(body),
+                  '/api/control': lambda: self._api_control(body),
                   '/api/restart': self._api_restart,
                   '/api/health': lambda: self._api_health_probe(body)}
         if path in routes:
@@ -292,9 +330,25 @@ class APIHandler(http.server.BaseHTTPRequestHandler):
             self._json({'error': 'Could not persist configuration; previous configuration retained'}, 500)
 
     # ── ETS project and entities ──────────────────────────────────────
+    def _api_control(self, body):
+        from flappy.ets.importer import load
+        from flappy.manager.config import load_config
+        try:
+            request = json.loads(body)
+            entity = next((e for e in load()['entities'] if e['id'] == request['id']), None)
+            if not entity:
+                raise ValueError('That device no longer exists')
+            if not load_config().get('engine_enabled'):
+                raise ValueError('Turn control on first')
+            send_to_engine(*control_command(entity, request['key'], request['value']))
+            self._json({'ok': True})
+        except (ValueError, KeyError, TypeError) as exc:
+            self._json({'error': str(exc)}, 400)
+
     def _api_entities(self):
         from flappy.ets.importer import before_import, load
         data = load()
+        data['names'] = all_names(data)
         data['can_undo'] = os.path.isfile(before_import())
         self._json(data)
 
@@ -307,6 +361,23 @@ class APIHandler(http.server.BaseHTTPRequestHandler):
                     done = importer.undo_import()
                 self._json({'ok': True} if done else {'error': 'There is no earlier import to go back to'},
                            200 if done else 400)
+                return
+            if 'label' in update:
+                from flappy.knxip.cemi import canonical
+                address = canonical(str(update['label']['address']))
+                name = str(update['label'].get('name', '')).strip()[:80]
+                dpt = str(update['label'].get('dpt', ''))
+                if dpt and not re.fullmatch(r'\d{1,3}\.\d{3}', dpt):
+                    raise ValueError('Choose a datapoint type from the list')
+                with EDIT_LOCK:
+                    data = importer.load()
+                    labels = data.setdefault('labels', {})
+                    if name or dpt:
+                        labels[address] = dict(name=name, dpt=dpt)
+                    else:
+                        labels.pop(address, None)
+                    importer.save(data)
+                self._json({'ok': True})
                 return
             changes = {c['id']: c for c in update['changes']}
             with EDIT_LOCK:

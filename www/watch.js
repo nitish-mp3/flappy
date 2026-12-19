@@ -21,9 +21,9 @@ function problems() {
   if (traffic.storm) add('bad', 'The bus is overloaded (more than 40 telegrams a second).', '#health', 'Find the source');
   for (const c of (traffic.commands || []).filter(c => c.missed).slice(0, 4)) add('warn', `${c.command}: the actuator did not answer ${c.missed} of ${c.sent} commands.`, '#health', 'Details');
   if (config?.engine_enabled && !runtime.needs_restart) {
-    if (!engine.bus) add('bad', 'The entity engine has no bus connection.', '#entities', 'Open');
-    if (engine.timestamp && !engine.mqtt) add('bad', 'The entity engine cannot reach the MQTT broker, so Home Assistant sees no entities.', '#entities', 'Open');
-    if (engine.error) add('warn', 'Entity engine: ' + engine.error, '#entities', 'Open');
+    if (!engine.bus) add('bad', 'Control has no bus connection.', '#interfaces', 'Check interfaces');
+    if (config.mqtt_publish && engine.timestamp && !engine.mqtt) add('bad', 'Flappy cannot reach the MQTT broker, so Home Assistant sees no entities.', '#entities', 'Open');
+    if (engine.error) add('warn', 'Control: ' + engine.error, '#entities', 'Open');
   }
   for (const r of Object.values(engine.rules || {})) if (r.paused) add('bad', 'A rule is paused because it fired too often.', '#rules', 'Open rules');
   if (status.sessions && !status.active_sessions && fallbacks.length) add('warn', 'Nothing is connected to Flappy. Point the client at this host, port ' + (config?.listen_port || 3671) + '.', '#settings', 'Settings');
@@ -117,11 +117,13 @@ function telegramPanel(t, row) {
   const body = openPanel(t.destination, `<p>${esc(t.name || 'No ETS name for this address')}</p><dl>
     <dt>Time</dt><dd>${when(t.time)}</dd><dt>From device</dt><dd>${esc(t.source)}</dd><dt>Type</dt><dd>${esc(t.kind)}</dd>
     <dt>Value</dt><dd>${esc(decodeValue(data, dpt)) || 'none'}</dd><dt>Raw bytes</dt><dd>${esc(data) || 'none'}</dd>
-    <dt>Datapoint type</dt><dd>${esc(dpt || 'unknown')}</dd>
+    <dt>Datapoint type</dt><dd>${esc(dpt || 'not set yet')}</dd>
     ${!dpt && data.length === 4 ? `<dt>As temperature</dt><dd>${float9(raw)}</dd>` : ''}
     ${!dpt && data.length === 2 ? `<dt>As percent</dt><dd>${Math.round(raw * 100 / 255)} %</dd>` : ''}
     <dt>Direction</dt><dd>${t.sent ? 'sent by a client of Flappy' : 'received from the bus'}</dd><dt>Hop count</dt><dd>${t.hops}</dd></dl>
-    <div class="actions">${grouped ? `<button id="t-only" class="primary">Show only this address</button><button id="t-watch">${monitor.watch.includes(t.destination) ? 'Stop watching' : 'Watch'}</button>` : ''}<button id="t-source">Show only this device</button><button data-copy="${esc(t.destination)}">Copy address</button></div>`, row);
+    ${grouped ? labelForm(t.destination, t.name) : ''}
+    <div class="actions">${grouped ? `<button id="t-only">Show only this address</button><button id="t-watch">${monitor.watch.includes(t.destination) ? 'Stop watching' : 'Watch'}</button>` : ''}<button id="t-source">Show only this device</button><button data-copy="${esc(t.destination)}">Copy address</button></div>`, row);
+  wireLabel(body, t.destination, () => reloadTelegrams());
   const narrow = change => { Object.assign(monitor, change, {watchOnly: false, paused: false}); show('monitor'); };
   body.querySelector('#t-only')?.addEventListener('click', () => narrow({address: t.destination}));
   body.querySelector('#t-source').addEventListener('click', () => narrow({source: t.source}));
@@ -234,9 +236,11 @@ function drawAddresses() {
 }
 function addressPanel(r, row) {
   const body = openPanel(r.address, `<p>${esc(r.name || 'No ETS name for this address')}</p><dl>
-    <dt>Last value</dt><dd>${esc(decodeValue(r.data, app.dpts[r.address])) || 'none'}</dd><dt>Datapoint type</dt><dd>${esc(app.dpts[r.address] || 'unknown')}</dd>
+    <dt>Last value</dt><dd>${esc(decodeValue(r.data, app.dpts[r.address])) || 'none'}</dd><dt>Datapoint type</dt><dd>${esc(app.dpts[r.address] || 'not set yet')}</dd>
     <dt>Last from</dt><dd>${esc(r.source)}</dd><dt>Last seen</dt><dd>${when(r.time)}</dd><dt>Telegrams</dt><dd>${r.count.toLocaleString()}</dd></dl>
-    <div class="actions"><button class="primary" id="a-history">Show its telegrams</button><button id="a-watch">${monitor.watch.includes(r.address) ? 'Stop watching' : 'Watch'}</button><button data-copy="${esc(r.address)}">Copy address</button></div>`, row);
+    ${labelForm(r.address, r.name)}
+    <div class="actions"><button id="a-history">Show its telegrams</button><button id="a-watch">${monitor.watch.includes(r.address) ? 'Stop watching' : 'Watch'}</button><button data-copy="${esc(r.address)}">Copy address</button></div>`, row);
+  wireLabel(body, r.address, () => current === 'addresses' && views.addresses.poll());
   body.querySelector('#a-history').onclick = () => { Object.assign(monitor, {address: r.address, source: '', kind: '', range: '', watchOnly: false, paused: false}); location.hash = 'monitor'; };
   body.querySelector('#a-watch').onclick = e => { const on = !monitor.watch.includes(r.address); setWatch(r.address, on); e.target.textContent = on ? 'Stop watching' : 'Watch'; watchToast(r.address, on); };
 }

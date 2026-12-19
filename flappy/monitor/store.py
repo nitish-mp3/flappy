@@ -80,15 +80,18 @@ class TelegramWriter:
         latest = {}
         for row in rows:
             if row[4]:
-                count = latest.get(row[3], (0,))[0]
-                latest[row[3]] = (count + 1, row[0], row[2], row[5], row[6])
+                before = latest.get(row[3])
+                # A read asks for the value; it must not erase the one already known.
+                data = before[4] if before and row[5] == 'read' else row[6]
+                latest[row[3]] = ((before[0] if before else 0) + 1, row[0], row[2], row[5], data)
         with db:
             db.executemany('INSERT INTO telegrams(ts,sent,src,dst,grp,kind,data,hops,repeated) '
                            'VALUES (?,?,?,?,?,?,?,?,?)', rows)
             db.executemany(
                 'INSERT INTO addresses(dst,count,ts,src,kind,data) VALUES (?,?,?,?,?,?) '
                 'ON CONFLICT(dst) DO UPDATE SET count=count+excluded.count, ts=excluded.ts, '
-                'src=excluded.src, kind=excluded.kind, data=excluded.data',
+                'src=excluded.src, kind=excluded.kind, '
+                "data=CASE WHEN excluded.kind='read' AND length(excluded.data)=0 THEN data ELSE excluded.data END",
                 [(dst, *values) for dst, values in latest.items()])
 
     def prune(self, db):

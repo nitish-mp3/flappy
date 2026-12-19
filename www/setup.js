@@ -21,6 +21,44 @@ async function loadEntities() {
   catalog.data = await api('entities');
   fillAddresses(catalog.data.names);
   for (const e of catalog.data.entities) for (const [key, address] of Object.entries(e.addresses)) app.dpts[address] ||= e.dpt?.[key];
+  for (const [address, label] of Object.entries(catalog.data.labels || {})) if (label.dpt) app.dpts[address] = label.dpt;
+}
+
+// ── Naming an address and saying what its values mean ───────────────
+const DPTS = {
+  '1.001': 'On / off', '1.008': 'Up / down', '1.007': 'Step / stop', '1.002': 'True / false', '5.001': 'Percent, 0 to 100',
+  '5.010': 'Count, 0 to 255', '9.001': 'Temperature, °C', '9.004': 'Light level, lux', '9.005': 'Wind speed, m/s',
+  '9.007': 'Humidity, %', '9.008': 'CO2, ppm', '7.001': 'Count, 0 to 65535', '13.013': 'Energy, kWh', '14.056': 'Power, W',
+};
+const dptOptions = selected => `<option value="">Not set</option>${Object.entries(selected && !DPTS[selected] ? {[selected]: 'Type ' + selected, ...DPTS} : DPTS)
+  .map(([v, label]) => `<option value="${v}" ${v === selected ? 'selected' : ''}>${label} (${v})</option>`).join('')}`;
+function labelForm(address, name) {
+  const dpt = app.dpts[address] || '';
+  return `<h3>Name and type</h3><form data-edit="existing" class="label-form" novalidate>
+    <label>Name<input name="name" value="${esc(name || '')}" maxlength="80" placeholder="Hall ceiling light"></label>
+    <label>What the value means<select name="dpt">${dptOptions(dpt)}</select></label>
+    ${dpt ? '' : '<p class="hint">The bus carries only raw bytes. Choose the type to see real values, or import your ETS project to set them all at once.</p>'}
+    <div class="actions"><button class="primary">Save name and type</button><button type="button" data-device>Make it a device</button></div></form>`;
+}
+function wireLabel(body, address, saved) {
+  const form = body.querySelector('.label-form');
+  if (!form) return;
+  form.onsubmit = event => {
+    event.preventDefault();
+    const name = form.elements.name.value.trim(), dpt = form.elements.dpt.value;
+    busy(form.querySelector('button.primary'), 'Saving…', async () => {
+      await queued(async () => { await api('entities', {label: {address, name, dpt}}); if (!dpt) delete app.dpts[address]; await loadEntities(); });
+      if (body.isConnected) closePanel();
+      toast(`${address} saved.`);
+      saved?.(name, dpt);
+    });
+  };
+  form.querySelector('[data-device]').onclick = async () => {
+    panel.dirty = false;            // what was typed is carried into the new form
+    const dpt = form.elements.dpt.value, name = form.elements.name.value.trim();
+    if (!catalog.data.revision) { try { await loadEntities(); } catch (e) { failed(e); return; } }
+    addPanel({name, dpt, address, platform: dpt.startsWith('1.') || !dpt ? 'switch' : 'sensor'});
+  };
 }
 function redrawEntities() {
   if (current !== 'entities') return;
@@ -49,15 +87,17 @@ function matching() {
 }
 function engineLine() {
   const e = app.engine;
-  if (!app.config.engine_enabled) return `<span class="dot warn">The Flappy engine is off. Use it, or create these in Home Assistant’s KNX integration.</span> <button id="engine-on" data-key="engine-on">Turn engine on</button>`;
-  if (app.runtime.needs_restart || app.dirty) return '<span class="dot warn">Save and restart to start the entity engine.</span>';
-  return `<span class="dot ${e.bus && e.mqtt ? 'ok' : 'bad'}">Engine: bus ${e.bus ? 'connected' : 'not connected'}, MQTT ${e.mqtt ? 'connected' : 'not connected'}, ${e.entities || 0} entities published${e.dropped_commands ? `, ${e.dropped_commands} commands dropped while the bus was down` : ''}.</span> ${esc(e.error || '')}`;
+  if (!app.config.engine_enabled) return `<span class="dot warn">Control is off.</span> <button id="engine-on" data-key="engine-on">Turn control on</button>`;
+  if (app.runtime.needs_restart || app.dirty) return '<span class="dot warn">Save and restart to apply your changes.</span>';
+  const bus = `bus ${e.bus ? 'connected' : 'not connected'}${e.dropped_commands ? `, ${e.dropped_commands} commands dropped while the bus was down` : ''}`;
+  if (!app.config.mqtt_publish) return `<span class="dot ${e.bus ? 'ok' : 'bad'}">Control on: ${bus}. Not shown in Home Assistant.</span> <button id="publish-ha" data-key="publish-ha">Show in Home Assistant</button>`;
+  return `<span class="dot ${e.bus && e.mqtt ? 'ok' : 'bad'}">Control on: ${bus}, MQTT ${e.mqtt ? 'connected' : 'not connected'}, ${e.entities || 0} published to Home Assistant.</span> ${esc(e.error || '')}`;
 }
 function drawEntities() {
   if (current !== 'entities') return;
   const rows = matching(), shown = rows.slice(0, 500), d = catalog.data, entities = catalog.tab === 'entities';
   setHTML($('engine-line'), engineLine());
-  setHTML($('entity-tabs'), tabs({entities: `Entities (${d.entities.length})`, unmapped: `Not mapped (${d.unmapped.length})`}, catalog.tab));
+  setHTML($('entity-tabs'), tabs({entities: `Devices (${d.entities.length})`, unmapped: `Not mapped (${d.unmapped.length})`}, catalog.tab));
   $('x-platform').hidden = $('x-review-label').hidden = $('bulk').hidden = !entities;
   if (entities) for (const [id, label, enabled] of [['bulk-on', 'Enable', true], ['bulk-off', 'Disable', false]]) {
     const count = rows.filter(e => e.enabled !== enabled).length;
@@ -111,18 +151,19 @@ function entityPanel(e, row) {
   };
 }
 const gaInput = (name, value = '', required = false) => `<input name="${name}" list="ga" value="${esc(value)}" placeholder="1/2/3" data-check="group" autocomplete="off" ${required ? 'required' : ''}>`;
-function addPanel() {
-  const body = openPanel('Add an entity', `<form data-edit="new" novalidate>
-    <label>Type<select name="platform">${options(PLATFORMS, 'light')}</select></label>
-    <label>Name<input name="name" maxlength="80" required></label><label>Room<input name="room" maxlength="80"></label>
+function addPanel(from = {}) {
+  const body = openPanel('Add a device', `<form data-edit="new" novalidate>
+    <label>Type<select name="platform">${options(PLATFORMS, from.platform || 'light')}</select></label>
+    <label>Name<input name="name" value="${esc(from.name || '')}" maxlength="80" required></label><label>Room<input name="room" maxlength="80"></label>
     <fieldset id="ga-fields"></fieldset>
-    <div class="actions"><button class="primary">Add entity</button></div></form>`);
+    <div class="actions"><button class="primary">Add device</button></div></form>`);
   const form = body.querySelector('form');
   const fields = () => {
     const platform = form.elements.platform.value;
     // The first address makes the entity work; the others are optional extras.
     body.querySelector('#ga-fields').innerHTML = FIELDS[platform].map((key, n) => `<label>${KEYS[key]}${n ? ' (optional)' : ''}${gaInput('ga-' + key, '', !n)}</label>`).join('')
-      + (platform === 'sensor' ? '<label>Datapoint type<input name="dpt" value="9.001" required></label>' : '');
+      + (platform === 'sensor' ? `<label>What the value means<select name="dpt">${dptOptions(from.dpt || '9.001')}</select></label>` : '');
+    if (from.address) body.querySelector('#ga-fields input').value = from.address;
   };
   form.elements.platform.onchange = fields; fields();
   form.onsubmit = event => {
@@ -133,7 +174,8 @@ function addPanel() {
     busy(form.querySelector('button.primary'), 'Adding…', async () => {
       if (await changeEntities([], {platform, name: f.name.value, room: f.room.value, dpt: f.dpt?.value, addresses})) {
         if (body.isConnected) closePanel();
-        toast(`“${f.name.value.trim()}” added.`);
+        toast(`“${f.name.value.trim()}” added. Operate it on the Control page.`);
+        if (current === 'control') { $('devices').drawn = null; drawControl(); }
       }
     });
   };
@@ -200,8 +242,9 @@ function importPanel() {
         toast(summary);
         out.className = 'ok-text'; out.textContent = summary;
         const next = body.querySelector('#next-step');
-        if (!app.config.engine_enabled) offerEngine(next);
-        else out.textContent += ' The engine picks them up within a few seconds.';
+        if (!app.config.engine_enabled || !app.config.mqtt_publish) offerEngine(next);
+        else out.textContent += ' Home Assistant gets them within a few seconds.';
+        if (current === 'control') { $('devices').drawn = null; drawControl(); }
         next.insertAdjacentHTML('afterbegin', '<div class="actions"><button type="button" id="next-knx">Create in KNX integration instead</button></div>');
         next.querySelector('#next-knx').onclick = knxPanel;
       } catch (e) {
@@ -240,16 +283,16 @@ async function knxPanel() {
   }
 }
 function offerEngine(box) {
-  box.innerHTML = `<p>Or let Flappy run them itself, over MQTT. This needs an MQTT broker add-on.${app.dirty ? ' Your other unsaved changes are saved too.' : ''}</p><div class="actions"><button type="button" class="primary">Turn on and restart</button></div>`;
+  box.innerHTML = `<p>${app.config.engine_enabled ? 'They are ready on the Control page. ' : ''}Flappy can also show them in Home Assistant itself. This needs the Mosquitto broker add-on.${app.dirty ? ' Your other unsaved changes are saved too.' : ''}</p><div class="actions"><button type="button" class="primary">Show in Home Assistant and restart</button></div>`;
   box.querySelector('button').onclick = e => busy(e.target, 'Restarting…', async () => {
-    app.config.engine_enabled = true;
+    Object.assign(app.config, {engine_enabled: true, mqtt_publish: true});
     await api('config', app.config); await loadConfig();
     await restart();
     box.textContent = 'Restarting. Entities appear in Home Assistant once the engine connects.';
   });
 }
 views.entities = {
-  title: 'Entities', hint: 'What Flappy creates in Home Assistant over MQTT.', every: 4000,
+  title: 'Devices', hint: 'What you can operate, and what Home Assistant gets.', every: 4000,
   async render(el) {
     el.insertAdjacentHTML('beforeend', `<p class="notice" id="engine-line"></p>
       <div class="toolbar"><button id="import" class="primary">Import ETS project</button><button id="to-knx">Create in KNX integration</button><button id="add-entity">Add by hand</button></div>
@@ -271,7 +314,10 @@ views.entities = {
       const list = matching().filter(x => x.enabled !== enabled);
       busy(e.target, 'Saving…', () => setEnabled(list, enabled)).then(drawEntities);
     };
-    $('engine-line').onclick = e => { if (e.target.id === 'engine-on') { app.config.engine_enabled = true; changed(); drawEntities(); toast('Engine turned on. Save, then restart Flappy.', {tone: 'info'}); } };
+    $('engine-line').onclick = e => {
+      if (e.target.id === 'engine-on') turnOn({engine_enabled: true}, e.target);
+      else if (e.target.id === 'publish-ha') turnOn({mqtt_publish: true}, e.target);
+    };
     $('entity-table').onclick = e => {
       const start = e.target.dataset.start;
       if (start) { guard(start === 'import' ? importPanel : addPanel); return; }
@@ -302,7 +348,7 @@ const saveRules = change => queued(async () => {
 function drawRules() {
   if (current !== 'rules') return;
   const live = app.engine.rules || {};
-  setHTML($('rule-line'), !app.config.engine_enabled ? '<span class="dot warn">The Flappy engine is off, so rules do not run.</span> <a href="#settings">Turn it on in Settings</a>'
+  setHTML($('rule-line'), !app.config.engine_enabled ? '<span class="dot warn">Control is off, so rules do not run.</span> <a href="#settings">Turn it on in Settings</a>'
     : app.runtime.needs_restart || app.dirty ? '<span class="dot warn">Save and restart Flappy to start the engine.</span>'
     : `<span class="dot ${app.engine.bus ? 'ok' : 'bad'}">${app.engine.bus ? 'Rules are running' : 'No bus connection, so rules cannot run'}</span>`);
   setHTML($('rule-rows'), rules.rules.map(r => {
@@ -553,8 +599,9 @@ const SETTINGS = [
     ['max_sessions', 'Most clients at once', [1, 16]],
     ['session_timeout', 'Drop a silent client after (seconds)', [30, 3600]],
   ]],
-  ['Flappy engine and protection', [
-    ['engine_enabled', 'Run the Flappy engine: rules, and entities over MQTT', 'check'],
+  ['Control and protection', [
+    ['engine_enabled', 'Control devices from Flappy and run rules', 'check'],
+    ['mqtt_publish', 'Show devices in Home Assistant (needs an MQTT broker)', 'check'],
     ['suppress_loops', 'Drop telegrams that are looping', 'check'],
     ['log_level', 'Log detail', {debug: 'Debug', info: 'Info', warning: 'Warnings', error: 'Errors only'}],
   ]],

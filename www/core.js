@@ -202,7 +202,9 @@ function openPanel(title, html, row) {
     form.addEventListener('input', e => { touched(); if (e.target.getAttribute('aria-invalid') !== null) mark(e.target, problem(e.target)); });
     form.addEventListener('click', e => { if (e.target.matches('[data-add], [data-drop]')) touched(); });
   }
-  (body.querySelector('input:not([type="checkbox"]):not([type="file"]), select') || $('panel-close')).focus({preventScroll: true});
+  // Start in the first field, except where the panel is mainly for reading.
+  const field = [...body.querySelectorAll('input:not([type="checkbox"]):not([type="file"]), select')].find(i => !i.closest('.label-form'));
+  (field || $('panel-close')).focus({preventScroll: true});
   return body;
 }
 function closePanel() {
@@ -243,7 +245,7 @@ async function restart() {
 
 // ── Routing ─────────────────────────────────────────────────────────
 function show(name) {
-  if (!views[name]) name = 'overview';
+  if (!views[name]) name = 'control';
   if (name !== current) closePanel();
   current = name;
   clearTimeout(pollTimer);
@@ -382,6 +384,7 @@ window.addEventListener('DOMContentLoaded', async function boot() {
     const entities = await api('entities');
     for (const e of entities.entities) for (const [key, address] of Object.entries(e.addresses)) app.dpts[address] ||= e.dpt?.[key];
     for (const u of entities.unmapped) app.dpts[u.address] ||= u.dpt;
+    for (const [address, label] of Object.entries(entities.labels || {})) if (label.dpt) app.dpts[address] = label.dpt;
     fillAddresses(entities.names);
   } catch (e) { toast('Could not load ETS names: ' + e.message, {tone: 'error'}); }
   await refreshStatus();

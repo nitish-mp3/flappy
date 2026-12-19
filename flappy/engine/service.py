@@ -21,7 +21,7 @@ from xknx.telegram import GroupAddress, Telegram
 from xknx.telegram.apci import GroupValueRead, GroupValueResponse, GroupValueWrite
 
 from flappy.engine.bridge import (AVAILABILITY, READ_TOPIC, SEND_TOPIC, TELEGRAM_TOPIC, Bridge,
-                                  parse_send)
+                                  cached_payload, parse_send)
 from flappy.engine.rules import RULES_FILE, Rules, load as load_rules
 from flappy.ets.importer import ENTITIES_FILE, load
 from flappy.ha import export
@@ -36,6 +36,8 @@ STATUS_FILE = '/run/flappy-engine.json'
 READ_PER_SECOND = 8     # well under what one TP line can carry
 MQTT_RETRY_AFTER = 60   # then rebuild the client: the broker's credentials may have changed
 HA_STATUS = 'homeassistant/status'
+# Loopback only: the web page's Control screen sends its telegrams through here.
+CONTROL_PORT = int(os.environ.get('FLAPPY_CONTROL_PORT', 8098))
 
 
 def read_json(path, default):
@@ -54,6 +56,17 @@ def mqtt_settings():
         'Authorization': 'Bearer ' + os.environ.get('SUPERVISOR_TOKEN', '')})
     with urllib.request.urlopen(request, timeout=10) as response:
         return json.load(response)['data']
+
+
+class Control(asyncio.DatagramProtocol):
+    def __init__(self, engine):
+        self.engine = engine
+
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def datagram_received(self, data, address):
+        self.transport.sendto(self.engine.on_control(data), address)
 
 
 class Engine:
@@ -127,6 +140,23 @@ class Engine:
         else:
             self.bridge.on_command(where, text)
 
+    def on_control(self, data):
+        """A command from the Control page. Answers b'ok', or why it was not sent."""
+        if not self.bus_up:
+            self.dropped += 1
+            return b'nobus'
+        try:
+            request = json.loads(data)
+            address, payload = canonical(request['address']), cached_payload(request['payload'])
+            self.send(address, payload)
+            self.bridge.on_telegram(address, payload)
+        except asyncio.QueueFull:
+            return b'busy'
+        except Exception as exc:    # a malformed datagram must not hurt the engine
+            log.warning('Rejected control request: %s', exc)
+            return b'bad'
+        return b'ok'
+
     # ── KNX ───────────────────────────────────────────────────────────
     def send(self, address, payload):
         if not self.bus_up:         # never queued for later
@@ -159,6 +189,7 @@ class Engine:
         self.bus_up = state == XknxConnectionState.CONNECTED
         self.publish(AVAILABILITY, 'online' if self.bus_up else 'offline')
         if self.bus_up:
+            self.error = ''
             self.start_resync()
         else:
             self.rules.cancel_all()     # delayed actions must not run late
@@ -244,6 +275,8 @@ class Engine:
             telegrams=self.received, dropped_commands=self.dropped, error=self.error, rules=self.rules.status())), durable=False)
 
     async def keep_mqtt(self):
+        if not self.config.get('mqtt_publish'):
+            return                  # standalone: no broker needed or wanted
         now = time.monotonic()
         if self.mqtt and self.mqtt.is_connected():
             self.mqtt_seen = now
@@ -281,6 +314,12 @@ class Engine:
         self.bridge.cache = read_json(CACHE_FILE, {})
         self.reload()
         self.reload_rules()
+        control = None
+        try:
+            control, _ = await self.loop.create_datagram_endpoint(
+                lambda: Control(self), local_addr=('127.0.0.1', CONTROL_PORT))
+        except OSError as exc:
+            log.error('The Control page cannot send: port %s is in use (%s)', CONTROL_PORT, exc)
         tasks = [self.loop.create_task(self.sender()), self.loop.create_task(self.connect_bus())]
         while not self.stop.is_set():
             try:
@@ -291,6 +330,8 @@ class Engine:
                 await asyncio.wait_for(self.stop.wait(), 2)
             except asyncio.TimeoutError:
                 pass
+        if control:
+            control.close()
         self.publish(AVAILABILITY, 'offline')
         self.rules.cancel_all()
         for task in [*tasks, self.reading]:

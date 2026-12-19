@@ -37,6 +37,7 @@ def merge(result, previous):
     ids = {e['id'] for e in result['entities']}
     result['entities'] += [e for e in previous.get('entities', [])
                            if e.get('confidence') == 'manual' and e['id'] not in ids]
+    result['labels'] = previous.get('labels', {})     # names and types typed in by hand
     return result
 
 
