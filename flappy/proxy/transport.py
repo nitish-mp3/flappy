@@ -68,10 +68,11 @@ class UDPTransport:
                     time.sleep(1)
                 continue
 
-            # Dispatch in a separate thread to avoid blocking
-            threading.Thread(target=self.dispatch,
-                             args=(data, addr),
-                             daemon=True).start()
+            # Dispatch here, not in a new thread, so telegrams keep their order.
+            try:
+                self.dispatch(data, addr)
+            except Exception:
+                log.exception(f"UDP frame from {addr[0]} failed")
 
     def sendto(self, data: bytes, addr: Tuple[str, int]) -> bool:
         """Send data to a specific address."""
@@ -210,12 +211,6 @@ class BackendConnector:
         On success, self._last_good_sock is set to the working socket.
         The caller should use it instead of the original bsock.
         """
-        import time as _time
-        from knx_const import (
-            CONNECT_REQ, CONNECT_RESP, PROTO_TCP, PROTO_UDP,
-            CRI_TUNNEL_V1, CRI_TUNNEL_V2,
-            make_frame, make_hpai, parse_hpai, parse_frame, read_tcp_frame,
-        )
 
         self._last_good_sock = None
 
@@ -229,7 +224,7 @@ class BackendConnector:
     def _negotiate_tcp(self, bsock, host, port, client_cri=None):
         """TCP tunnel negotiation — fresh socket per attempt after rejection."""
         import time as _time
-        from knx_const import (
+        from flappy.knxip.frames import (
             CONNECT_REQ, CONNECT_RESP, PROTO_TCP,
             CRI_TUNNEL_V1,
             make_frame, make_hpai, parse_hpai, read_tcp_frame,
@@ -315,7 +310,7 @@ class BackendConnector:
     def _negotiate_udp(self, bsock, host, port, client_cri=None):
         """UDP tunnel negotiation — multiple attempts on same socket."""
         import time as _time
-        from knx_const import (
+        from flappy.knxip.frames import (
             CONNECT_REQ, CONNECT_RESP, PROTO_UDP,
             CRI_TUNNEL_V1, CRI_TUNNEL_V2,
             make_frame, make_hpai, parse_hpai, parse_frame,

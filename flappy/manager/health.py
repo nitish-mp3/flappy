@@ -9,20 +9,17 @@ Supports two methods:
 """
 
 import socket
-import struct
 import logging
 import time
-from typing import Optional
 
-from knx_const import (
-    MAGIC, PROTO_UDP, PROTO_TCP,
-    CONNECT_REQ, CONNECT_RESP, DISCONNECT_REQ,
-    DESCRIPTION_REQ, DESCRIPTION_RESP,
+from flappy.knxip.frames import (
+    PROTO_UDP, PROTO_TCP, CONNECT_REQ,
+    CONNECT_RESP, DISCONNECT_REQ, DESCRIPTION_REQ,
     CONNSTATE_REQ, CONNSTATE_RESP,
-    E_NO_ERROR,
-    CRI_TUNNEL_V1, CRI_TUNNEL_V2,
-    make_frame, make_hpai, parse_frame, parse_hpai,
-    read_tcp_frame, valid_desc_response,
+    E_NO_ERROR, CRI_TUNNEL_V1,
+    CRI_TUNNEL_V2,
+    make_frame, make_hpai,
+    parse_frame, read_tcp_frame, valid_desc_response,
 )
 
 log = logging.getLogger('knx_health')

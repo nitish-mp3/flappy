@@ -1,4 +1,3 @@
-import copy
 import json
 import os
 from pathlib import Path
@@ -13,20 +12,20 @@ import urllib.error
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import knx_config as config
-import knx_events as events
-from knx_manager import Selection, Endpoint
-from knx_discovery import parse_search
-from knx_const import make_frame, make_hpai, SEARCH_RESP, DESCRIPTION_RESP
-from knx_const import (CONNECT_REQ, CONNECT_RESP, TUNNELLING_REQ, DISCONNECT_REQ,
-                       CONNSTATE_REQ, CONNSTATE_RESP, parse_frame, read_tcp_frame)
-from knx_health import probe_description_tcp, probe_description_udp
-from knx_proxy import KNXProxy
-from knx_session import Session
-from knx_session import SessionManager
-from knx_transport import BackendConnector
-from knx_usb import KNXUSBBridge
-import knx_webui as web
+from flappy.manager import config
+from flappy.manager import events
+from flappy.manager.service import Selection
+from flappy.manager.discovery import parse_search
+from flappy.knxip.frames import make_frame, make_hpai, SEARCH_RESP, DESCRIPTION_RESP
+from flappy.knxip.frames import (CONNECT_REQ, CONNECT_RESP, TUNNELLING_REQ, CONNSTATE_REQ,
+                       CONNSTATE_RESP, parse_frame, read_tcp_frame)
+from flappy.manager.health import probe_description_tcp, probe_description_udp
+from flappy.proxy.server import KNXProxy
+from flappy.proxy.session import Session
+from flappy.proxy.session import SessionManager
+from flappy.proxy.transport import BackendConnector
+from flappy.usb.bridge import KNXUSBBridge
+from flappy.web import server as web
 
 
 def interface(ident='one', role='fallback', kind='ip'):

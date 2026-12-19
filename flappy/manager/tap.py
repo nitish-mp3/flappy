@@ -3,10 +3,10 @@ import collections
 import socket
 import threading
 import time
-from knx_const import (make_frame, make_hpai, parse_frame, read_tcp_frame, TUNNELLING_REQ,
+from flappy.knxip.frames import (make_frame, make_hpai, parse_frame, read_tcp_frame, TUNNELLING_REQ,
                        TUNNELLING_ACK, CONNSTATE_REQ, CONNSTATE_RESP, DISCONNECT_REQ,
                        DISCONNECT_RESP, SECURE_WRAPPER)
-from knx_transport import BackendConnector
+from flappy.proxy.transport import BackendConnector
 
 
 class TelegramMonitor:
@@ -35,7 +35,7 @@ class TelegramMonitor:
                 sock = connector.open_socket(host, port, proto)
                 if self.item.get('secure'):
                     # Reuse existing, tested secure handshake implementation.
-                    from knx_proxy import KNXProxy
+                    from flappy.proxy.server import KNXProxy
                     secure = KNXProxy._establish_secure_session(
                         None, sock, host, port, self.item.get('device_password', ''),
                         self.item.get('user_password', ''), self.item.get('user_id', 1))

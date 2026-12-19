@@ -7,12 +7,27 @@ from contextlib import contextmanager
 DB = os.environ.get('FLAPPY_EVENTS', '/data/flappy-events.sqlite3')
 
 
+def _open():
+    db = sqlite3.connect(DB, timeout=5)
+    try:
+        db.execute('CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, timestamp REAL, '
+                   'interface_id TEXT, kind TEXT, message TEXT)')
+    except sqlite3.DatabaseError:
+        db.close()
+        raise
+    return db
+
+
 @contextmanager
 def connection():
     os.makedirs(os.path.dirname(DB), exist_ok=True)
-    db = sqlite3.connect(DB, timeout=5)
-    db.execute('CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, timestamp REAL, '
-               'interface_id TEXT, kind TEXT, message TEXT)')
+    try:
+        db = _open()
+    except sqlite3.DatabaseError as exc:
+        if 'malformed' not in str(exc) and 'not a database' not in str(exc):
+            raise
+        os.replace(DB, DB + '.damaged')     # keep it for support and start again
+        db = _open()
     try:
         with db:
             yield db

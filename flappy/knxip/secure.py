@@ -195,7 +195,7 @@ class SecureSession:
 
     def build_session_request(self) -> bytes:
         """Build a SESSION_REQUEST frame (ECDH public key)."""
-        from knx_const import make_hpai, make_frame, PROTO_TCP
+        from flappy.knxip.frames import make_hpai, make_frame, PROTO_TCP
         hpai = make_hpai('0.0.0.0', 0, PROTO_TCP)
         body = hpai + self.public_key
         return make_frame(SESSION_REQUEST_SVC, body)
@@ -263,7 +263,7 @@ class SecureSession:
         if not self.session_key:
             raise RuntimeError("Session key not derived yet")
 
-        from knx_const import make_frame
+        from flappy.knxip.frames import make_frame
 
         # additional_data: header + reserved(0x00) + user_id + XOR(pub_keys)
         additional = (

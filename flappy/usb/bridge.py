@@ -14,10 +14,10 @@ so the proxy treats it exactly like any other IP backend.
 
 Usage:
   # Discovery mode (used by pre-flight script):
-  python3 knx_usb.py --discover
+  python3 -m flappy.usb.bridge --discover
 
-  # Bridge mode (used by run.sh):
-  python3 knx_usb.py --bridge /dev/bus/usb/003/012 --port 13671
+  # Bridge mode (started by the manager):
+  python3 -m flappy.usb.bridge --bridge /dev/bus/usb/003/012 --port 13671
 """
 
 import os
@@ -30,7 +30,7 @@ import signal
 import logging
 import threading
 from pathlib import Path
-from typing import Optional, List, Dict, Tuple
+from typing import Optional, List
 
 log = logging.getLogger('knx_usb')
 
@@ -748,13 +748,13 @@ class KNXUSBBridge:
 
     def _handle_client(self, sock: socket.socket):
         """Handle KNXnet/IP protocol with a connected client."""
-        from knx_const import (
-            MAGIC, HEADER_SIZE,
-            CONNECT_REQ, CONNECT_RESP, CONNSTATE_REQ, CONNSTATE_RESP,
-            DISCONNECT_REQ, DISCONNECT_RESP,
-            TUNNELLING_REQ, TUNNELLING_ACK, DESCRIPTION_REQ, DESCRIPTION_RESP,
-            PROTO_TCP, E_NO_ERROR,
-            make_frame, make_hpai, parse_frame, read_tcp_frame,
+        from flappy.knxip.frames import (
+            CONNECT_REQ, CONNECT_RESP,
+            CONNSTATE_REQ, CONNSTATE_RESP, DISCONNECT_REQ, DISCONNECT_RESP,
+            TUNNELLING_REQ, TUNNELLING_ACK,
+            DESCRIPTION_REQ, DESCRIPTION_RESP, PROTO_TCP, E_NO_ERROR,
+            make_frame, make_hpai,
+            read_tcp_frame,
         )
 
         try:
@@ -892,7 +892,7 @@ class KNXUSBBridge:
 
     def _usb_read_loop(self):
         """Read cEMI frames from USB and forward to connected client."""
-        from knx_const import (
+        from flappy.knxip.frames import (
             TUNNELLING_REQ, make_frame,
         )
 
@@ -902,7 +902,7 @@ class KNXUSBBridge:
                 continue
 
             if self._monitor_enabled and self._monitor_recent and time.monotonic() - self._monitor_flush >= 1:
-                from knx_config import atomic_write
+                from flappy.manager.config import atomic_write
                 self._monitor_flush = time.monotonic()
                 try:
                     atomic_write(f'/run/flappy-usb-{self.port}.json', json.dumps({
@@ -955,8 +955,8 @@ def main():
 
     if len(sys.argv) < 2:
         print("Usage:")
-        print("  knx_usb.py --discover            # List KNX USB devices")
-        print("  knx_usb.py --bridge PATH --port N # Start USB-to-KNXnet/IP bridge")
+        print("  flappy.usb.bridge --discover            # List KNX USB devices")
+        print("  flappy.usb.bridge --bridge PATH --port N # Start USB-to-KNXnet/IP bridge")
         sys.exit(1)
 
     mode = sys.argv[1]
@@ -1028,7 +1028,7 @@ def main():
         log.warning("USB device disconnected or bridge stopped")
         bridge.stop()
         transport.close()
-        sys.exit(1)  # Non-zero exit signals run.sh to failover
+        sys.exit(1)  # Non-zero exit signals the manager to fail over
 
     else:
         print(f"Unknown mode: {mode}")

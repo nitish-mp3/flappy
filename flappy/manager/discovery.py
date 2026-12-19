@@ -1,7 +1,7 @@
 """Bounded, non-connecting KNXnet/IP multicast discovery."""
 import socket
 import time
-from knx_const import make_frame, make_hpai, parse_frame, SEARCH_REQ, SEARCH_RESP
+from flappy.knxip.frames import make_frame, make_hpai, parse_frame, SEARCH_REQ, SEARCH_RESP
 
 
 def parse_search(data, source):

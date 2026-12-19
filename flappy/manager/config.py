@@ -14,10 +14,10 @@ DEFAULTS = dict(frontend_protocol='udp', listen_port=3671, health_check_interval
                 health_check_fall=2, health_check_rise=2, connection_timeout=1,
                 failback_mode='auto', failback_delay_seconds=30, max_sessions=8,
                 session_timeout=120, drain_timeout_seconds=5, log_level='info',
-                notify_on_failover=False)
+                notify_on_failover=False, engine_enabled=False, suppress_loops=False)
 
 
-def atomic_write(path, text):
+def atomic_write(path, text, durable=True):
     directory = str(Path(path).parent)
     os.makedirs(directory, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix='.flappy-', dir=directory)
@@ -25,7 +25,8 @@ def atomic_write(path, text):
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
             f.write(text)
             f.flush()
-            os.fsync(f.fileno())
+            if durable:
+                os.fsync(f.fileno())
         os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
@@ -73,8 +74,9 @@ def load_config():
 def validate(cfg):
     if cfg.get('schema_version', 1) != 1:
         raise ValueError('Unsupported configuration schema version')
-    if type(cfg.get('notify_on_failover', False)) is not bool:
-        raise ValueError('notify_on_failover must be true or false')
+    for flag in ('notify_on_failover', 'engine_enabled', 'suppress_loops'):
+        if type(cfg.setdefault(flag, False)) is not bool:
+            raise ValueError(f'{flag} must be true or false')
     def number(obj, key, lo, hi, default):
         value = obj.setdefault(key, default)
         if type(value) is not int or not lo <= value <= hi:
@@ -192,3 +194,24 @@ def save_config(updates):
                 atomic_write(legacy_backup, legacy.read())
         atomic_write(CONFIG_FILE, json.dumps(cfg, indent=2))
         return cfg
+
+
+def load_runtime_config():
+    """
+    The configuration to run with, and a warning if it is not the saved one.
+    A damaged or invalid file falls back to the last one that worked, then to an
+    empty one, so the web UI always comes up to fix it.
+    """
+    good = CONFIG_FILE + '.last-good.json'
+    try:
+        cfg = validate(load_config())
+        if os.path.exists(CONFIG_FILE):
+            atomic_write(good, json.dumps(cfg))
+        return cfg, ''
+    except (ValueError, TypeError, KeyError, AttributeError, OSError) as exc:
+        problem = f'Saved configuration is invalid ({exc}).'
+    try:
+        with open(good, encoding='utf-8') as f:
+            return validate(json.load(f)), problem + ' Running the last working one.'
+    except (ValueError, TypeError, KeyError, AttributeError, OSError):
+        return validate(migrate({})), problem + ' No interfaces are active.'

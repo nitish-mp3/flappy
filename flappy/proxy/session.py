@@ -6,7 +6,6 @@ Manages KNX tunnelling sessions: creation, lifecycle, metrics, draining.
 """
 
 import socket
-import struct
 import threading
 import time
 import logging
@@ -14,19 +13,10 @@ import json
 import os
 from typing import Optional, Tuple, Dict, List
 
-from knx_const import (
-    MAGIC, PROTO_UDP, PROTO_TCP, BACKEND_FILE, BACKEND_REJECT_FILE,
-    METRICS_FILE, VERSION,
-    CONNECT_REQ, CONNECT_RESP, CONNSTATE_REQ, CONNSTATE_RESP,
-    DISCONNECT_REQ, DISCONNECT_RESP, TUNNELLING_REQ, TUNNELLING_ACK,
-    DESCRIPTION_REQ, DESCRIPTION_RESP, SEARCH_REQ, SEARCH_RESP,
-    SEARCH_REQ_EXT, SEARCH_RESP_EXT,
-    SECURE_WRAPPER, SECURE_SESSION_REQ, SECURE_SESSION_RESP,
-    SECURE_SESSION_AUTH, SECURE_SESSION_STATUS,
-    E_NO_ERROR, E_NO_MORE_CONNS, E_DATA_CONN, HARD_REJECT_CODES,
-    CRI_TUNNEL_V1, CRI_TUNNEL_V2, CRI_TUNNEL_EX, CRD_DEFAULT,
-    make_frame, make_hpai, parse_hpai, parse_frame, read_tcp_frame,
-    tunnel_channel_id, svc_name,
+from flappy.knxip.frames import (
+    PROTO_UDP, PROTO_TCP, BACKEND_FILE, BACKEND_REJECT_FILE, METRICS_FILE,
+    VERSION, DISCONNECT_REQ,
+    make_frame, make_hpai,
 )
 
 log = logging.getLogger('knx_session')
@@ -46,7 +36,9 @@ class Session:
         '_seq_out_offset', '_seq_in_offset',
         '_last_out_seq', '_last_in_seq',
         '_client_ia', '_backend_ia',
-        '_secure_session', '_swap_lock',
+        '_secure_session', '_swap_lock', '_tx_lock', '_client_lock',
+        '_last_backend_seq', 'backend_down', 'reconnect_requested',
+        'hb_pending_since', 'unacked', 'dropped', 'retransmits',
     ]
 
     def __init__(self, channel_id: int, client_type: str,
@@ -55,6 +47,15 @@ class Session:
                  backend_type: str, backend_addr: Tuple[str, int],
                  backend_sock: socket.socket):
         self._swap_lock = threading.RLock()
+        self._tx_lock = threading.RLock()       # backend writes and secure sequence
+        self._client_lock = threading.Lock()    # client writes
+        self._last_backend_seq = -1
+        self.backend_down = False
+        self.reconnect_requested = False
+        self.hb_pending_since = None
+        self.unacked = {}                       # backend seq -> [frame, sent_at, tries]
+        self.dropped = 0
+        self.retransmits = 0
         self.channel_id   = channel_id
         self.client_type  = client_type
         self.client_ctrl  = client_ctrl
@@ -84,27 +85,69 @@ class Session:
         self.telegrams_fwd = 0
         self.errors       = 0
 
-    def send_to_backend(self, data: bytes) -> bool:
-        """Send data to the backend socket."""
+    def _write_backend(self, data: bytes):
+        # Encrypting and writing under one lock keeps secure sequence numbers in wire order.
+        if self._secure_session:
+            data = self._secure_session.encrypt_frame(data)
+        if self.backend_type == 'tcp':
+            self.backend_sock.sendall(data)
+        else:
+            self.backend_sock.send(data)
+        self.bytes_out += len(data)
+
+    def send_to_backend(self, data: bytes, track_seq: Optional[int] = None) -> bool:
+        """Send a plain frame to the backend, optionally retransmitting until acknowledged."""
         try:
-            if self.backend_type == 'tcp':
-                self.backend_sock.sendall(data)
-            else:
-                self.backend_sock.send(data)
-            self.bytes_out += len(data)
+            with self._tx_lock:
+                if track_seq is not None:
+                    self.unacked[track_seq] = [data, time.monotonic(), 1]
+                self._write_backend(data)
             return True
         except Exception as e:
             log.debug(f"send_to_backend ch={self.channel_id}: {e}")
             self.errors += 1
             return False
 
+    def acknowledged(self, seq: int):
+        with self._tx_lock:
+            self.unacked.pop(seq, None)
+
+    def retransmit(self, now: float, timeout: float):
+        """Resend unacknowledged frames once; then declare the tunnel dead."""
+        with self._tx_lock:
+            if not self.unacked or self.backend_down:
+                return
+            oldest = next(iter(self.unacked.values()))
+            if now - oldest[1] < timeout:
+                return
+            if oldest[2] >= 2:
+                self.dropped += len(self.unacked)
+                self.unacked.clear()
+                self.reconnect_requested = True
+                return
+            try:
+                for entry in self.unacked.values():     # in order: the gateway rejects gaps
+                    self._write_backend(entry[0])
+                    entry[1], entry[2] = now, entry[2] + 1
+                    self.retransmits += 1
+            except Exception as e:
+                log.debug(f"retransmit ch={self.channel_id}: {e}")
+                self.reconnect_requested = True
+
+    def mark_backend_down(self):
+        with self._tx_lock:
+            self.backend_down = True
+            self.dropped += len(self.unacked)
+            self.unacked.clear()
+
     def send_to_client(self, data: bytes, udp_sock: Optional[socket.socket] = None) -> bool:
         """Send data to the client."""
         try:
-            if self.client_type == 'tcp' and self.client_sock:
-                self.client_sock.sendall(data)
-            elif self.client_ctrl and udp_sock:
-                udp_sock.sendto(data, self.client_ctrl)
+            with self._client_lock:
+                if self.client_type == 'tcp' and self.client_sock:
+                    self.client_sock.sendall(data)
+                elif self.client_ctrl and udp_sock:
+                    udp_sock.sendto(data, self.client_data or self.client_ctrl)
             self.bytes_in += len(data)
             return True
         except Exception as e:
@@ -138,6 +181,10 @@ class Session:
         self._backend_ch = new_channel_id
         self.last_seen = time.monotonic()
         self.errors = 0
+        self.backend_down = self.reconnect_requested = False
+        self.hb_pending_since = None
+        self._last_backend_seq = -1
+        self.unacked.clear()
         log.info(f"Session hot-swapped to {new_type.upper()} {new_addr[0]}:{new_addr[1]} ch={new_channel_id}")
         # Close old backend socket (best effort)
         if old_sock:
@@ -182,6 +229,9 @@ class Session:
             'bytes_out': self.bytes_out,
             'telegrams': self.telegrams_fwd,
             'errors': self.errors,
+            'dropped': self.dropped,
+            'retransmits': self.retransmits,
+            'backend_down': self.backend_down,
             'draining': self.draining,
         }
 
@@ -215,18 +265,18 @@ class SessionManager:
         with self._lock:
             return self._sessions.get(channel_id)
 
-    def add(self, session: Session) -> Optional[Session]:
+    def add(self, session: Session):
         """
-        Add a session. If a session with the same channel_id exists,
-        the old one is evicted and returned for cleanup.
+        Register a session. The client-facing channel is the backend's unless it
+        is already taken, so two clients can never share or evict each other.
         """
         with self._lock:
-            old = self._sessions.pop(session.channel_id, None)
-            self._sessions[session.channel_id] = session
+            channel = session.channel_id
+            while channel in self._sessions or channel == 0:
+                channel = (channel + 1) & 0xFF
+            session.channel_id = channel
+            self._sessions[channel] = session
             self._total_created += 1
-        if old:
-            log.info(f"Evicted old session ch={old.channel_id} for new connection")
-        return old
 
     def remove(self, channel_id: int) -> Optional[Session]:
         """Remove and return a session by channel ID."""
@@ -296,7 +346,7 @@ class SessionManager:
 
             # Send DISCONNECT_REQ to backend
             proto = PROTO_TCP if sess.backend_type == 'tcp' else PROTO_UDP
-            body = bytes([sess.channel_id, 0x00]) + make_hpai('0.0.0.0', 0, proto)
+            body = bytes([sess._backend_ch, 0x00]) + make_hpai('0.0.0.0', 0, proto)
             frame = make_frame(DISCONNECT_REQ, body)
             sess.send_to_backend(frame)
 
@@ -321,7 +371,7 @@ class SessionManager:
             try:
                 # Best-effort disconnect to backend
                 proto = PROTO_TCP if s.backend_type == 'tcp' else PROTO_UDP
-                body = bytes([s.channel_id, 0x00]) + make_hpai('0.0.0.0', 0, proto)
+                body = bytes([s._backend_ch, 0x00]) + make_hpai('0.0.0.0', 0, proto)
                 s.send_to_backend(make_frame(DISCONNECT_REQ, body))
             except Exception:
                 pass
@@ -364,7 +414,8 @@ def read_backend() -> Optional[Tuple[str, int, str]]:
     Returns (host, port, proto) or None.
     """
     try:
-        line = open(BACKEND_FILE).read().strip()
+        with open(BACKEND_FILE) as f:
+            line = f.read().strip()
         if not line or line == 'none':
             return None
         parts = line.rsplit(':', 2)

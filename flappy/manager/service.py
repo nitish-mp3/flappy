@@ -13,12 +13,18 @@ import urllib.request
 import threading
 import time
 from pathlib import Path
-from knx_config import load_config, validate, atomic_write
-from knx_health import probe_description_udp, probe_description_tcp
-from knx_events import record, last_transitions
-from knx_monitor import TelegramMonitor
+from flappy import VERSION
+from flappy.manager import first_run
+from flappy.manager.config import load_runtime_config, atomic_write
+from flappy.manager.health import probe_description_udp, probe_description_tcp
+from flappy.manager.events import record, last_transitions
+from flappy.manager.tap import TelegramMonitor
 
-ROOT = Path(__file__).resolve().parent
+APP_DIR = Path(__file__).resolve().parents[2]
+TRAFFIC_FILE = '/run/flappy-traffic.json'
+ENGINE_STATUS = '/run/flappy-engine.json'
+HANG_SECONDS = 30       # a child silent for this long is restarted
+SETTLE_SECONDS = 6      # wait at most this long for every interface before choosing
 STATUS_FILE = '/run/flappy-interfaces.json'
 SELECT_FILE = '/run/flappy-select.json'
 log = logging.getLogger('knx_manager')
@@ -131,7 +137,7 @@ class Endpoint:
         self.retry_at = time.monotonic() + 15
         device = item['device']
         if device == 'auto' or item.get('serial'):
-            from knx_usb import discover_knx_devices
+            from flappy.usb.bridge import discover_knx_devices
             devices = discover_knx_devices()
             if item.get('serial'):
                 devices = [d for d in devices if d.serial_number == item['serial']
@@ -142,7 +148,7 @@ class Endpoint:
             device = devices[0].device_path
         if not os.path.exists(device):
             raise RuntimeError('USB device is missing')
-        from knx_usb import resolve_usb_path
+        from flappy.usb.bridge import resolve_usb_path
         device = resolve_usb_path(device)
         mode = item.get('mode', 'auto')
         if mode == 'auto':
@@ -150,7 +156,7 @@ class Endpoint:
                 'native' if device.startswith(('/dev/bus/usb/', '/dev/hidraw')) else 'socat')
         if mode == 'native':
             self.bridge_protocol = 'tcp'
-            cmd = [sys.executable, str(ROOT / 'knx_usb.py'), '--bridge', device,
+            cmd = [sys.executable, '-m', 'flappy.usb.bridge', '--bridge', device,
                    '--port', str(self.port)]
         elif mode == 'knxd':
             self.bridge_protocol = 'udp'
@@ -173,7 +179,7 @@ class Endpoint:
         env = dict(os.environ, FLAPPY_USB_MONITOR='1' if item.get('telegrams') else '0',
                    FLAPPY_USB_PID=f'/run/knx-usb-{self.port}.pid')
         Path(f'/run/flappy-usb-{self.port}.json').unlink(missing_ok=True)
-        self.bridge = subprocess.Popen(cmd, env=env, start_new_session=True)
+        self.bridge = subprocess.Popen(cmd, env=env, start_new_session=True, cwd=APP_DIR)
         if self.stop.wait(1):
             raise RuntimeError('Stopping')
         if self.bridge.poll() is not None:
@@ -208,42 +214,52 @@ class Endpoint:
 
     def run(self):
         while not self.stop.is_set():
-            started = time.monotonic()
-            endpoint, latency, error = None, None, ''
             try:
-                endpoint, latency = self.check()
-            except Exception as exc:
-                error = str(exc)
-            ok = endpoint is not None
-            with self.lock:
-                previous = self.state['healthy']
-                self.good = self.good + 1 if ok else 0
-                self.bad = self.bad + 1 if not ok else 0
-                healthy = previous
-                if self.good >= self.cfg['health_check_rise']:
-                    healthy = True
-                if self.bad >= self.cfg['health_check_fall']:
-                    healthy = False
-                self.state.update(healthy=healthy, status='online' if healthy else
-                                  ('offline' if healthy is False else 'checking'),
-                                  last_check=time.time(), error=error, latency_ms=latency)
-                self.state['checks'] += 1
-                self.state['failures'] += int(not ok)
-                if endpoint:
-                    self.state['endpoint'] = endpoint
-                if previous != healthy and healthy is not None:
-                    stamp = time.time()
-                    self.state['last_up' if healthy else 'last_down'] = stamp
-                    try:
-                        record(self.item['id'], 'up' if healthy else 'down',
-                               'KNX description responding' if healthy else error)
-                    except Exception:
-                        log.exception('Unable to persist interface event')
-            native_tap = self.item['type'] == 'usb' and self.bridge_protocol == 'tcp'
-            if (ok and self.item.get('telegrams') and self.monitor is None and not native_tap
-                    and self.item['role'] == 'monitor'):
-                self.monitor = TelegramMonitor(self.item, endpoint)
-            self.stop.wait(max(0.1, self.cfg['health_check_interval'] - (time.monotonic()-started)))
+                self.run_once()
+            except Exception:       # this thread must outlive any one bad pass
+                log.exception('Health pass for %s failed', self.item['id'])
+                self.stop.wait(2)
+        self.close()
+
+    def run_once(self):
+        started = time.monotonic()
+        endpoint, latency, error = None, None, ''
+        try:
+            endpoint, latency = self.check()
+        except Exception as exc:
+            error = str(exc)
+        ok = endpoint is not None
+        with self.lock:
+            previous = self.state['healthy']
+            self.good = self.good + 1 if ok else 0
+            self.bad = self.bad + 1 if not ok else 0
+            healthy = previous
+            if self.good >= self.cfg['health_check_rise']:
+                healthy = True
+            if self.bad >= self.cfg['health_check_fall']:
+                healthy = False
+            self.state.update(healthy=healthy, status='online' if healthy else
+                              ('offline' if healthy is False else 'checking'),
+                              last_check=time.time(), error=error, latency_ms=latency)
+            self.state['checks'] += 1
+            self.state['failures'] += int(not ok)
+            if endpoint:
+                self.state['endpoint'] = endpoint
+            if previous != healthy and healthy is not None:
+                stamp = time.time()
+                self.state['last_up' if healthy else 'last_down'] = stamp
+                try:
+                    record(self.item['id'], 'up' if healthy else 'down',
+                           'KNX description responding' if healthy else error)
+                except Exception:
+                    log.exception('Unable to persist interface event')
+        native_tap = self.item['type'] == 'usb' and self.bridge_protocol == 'tcp'
+        if (ok and self.item.get('telegrams') and self.monitor is None and not native_tap
+                and self.item['role'] == 'monitor'):
+            self.monitor = TelegramMonitor(self.item, endpoint)
+        self.stop.wait(max(0.1, self.cfg['health_check_interval'] - (time.monotonic()-started)))
+
+    def close(self):
         if self.monitor:
             self.monitor.stop()
             self.monitor.thread.join(timeout=3)
@@ -255,22 +271,45 @@ class Endpoint:
                 os.killpg(self.bridge.pid, signal.SIGKILL)
 
 
+def hung(name, child, started):
+    """True if a child is alive but has stopped writing its status file."""
+    path = dict(proxy=TRAFFIC_FILE, engine=ENGINE_STATUS).get(name)
+    if not path or child.poll() is not None or time.monotonic() - started < HANG_SECONDS:
+        return False
+    try:
+        return time.time() - os.path.getmtime(path) > HANG_SECONDS
+    except OSError:
+        return True
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(name)s] %(levelname)s %(message)s')
-    cfg = validate(load_config())
+    if first_run.needed():
+        first_run.setup()
+    cfg, warning = load_runtime_config()
+    if warning:
+        log.error(warning)
+        try:
+            record('', 'degraded', warning)
+        except Exception:
+            log.exception('Could not record the configuration warning')
     stop = threading.Event()
     notifications = queue.Queue(maxsize=8)
     if cfg.get('notify_on_failover'):
         threading.Thread(target=notify_worker, args=(notifications, stop), daemon=True).start()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
+    if first_run.needed():
+        threading.Thread(target=first_run.keep_looking, args=(stop,), daemon=True).start()
     atomic_write('/run/flappy-runtime.json', json.dumps(cfg))
     atomic_write('/run/knx-active-backend', 'none')
     atomic_write('/run/knx-manager.pid', str(os.getpid()))
     env = dict(os.environ)
     for key, value in dict(FRONTEND_PROTOCOL=cfg['frontend_protocol'], MAX_SESSIONS=cfg['max_sessions'],
                            SESSION_TIMEOUT=cfg['session_timeout'], DRAIN_TIMEOUT=cfg['drain_timeout_seconds'],
-                           LOG_LEVEL=cfg['log_level'], FLAPPY_RUNTIME='/run/flappy-runtime.json').items():
+                           LOG_LEVEL=cfg['log_level'], FLAPPY_RUNTIME='/run/flappy-runtime.json',
+                           SUPPRESS_LOOPS=str(cfg['suppress_loops']).lower(),
+                           PYTHONPATH=APP_DIR).items():
         env[key] = str(value)
     children = {}
     child_retries, child_started, next_spawn = {}, {}, {}
@@ -279,12 +318,24 @@ def main():
     pending_signal = False
     proxy_started = 0
     rejected_until = {}
+    commands = {'proxy': ['flappy.proxy.server', str(cfg['listen_port'])],
+                'webui': ['flappy.web.server', '8099']}
+    if cfg['engine_enabled']:
+        commands['engine'] = ['flappy.engine.service']
+    started = time.monotonic()
     for endpoint in endpoints:
         endpoint.thread.start()
     try:
         while not stop.is_set():
-            for name, args in {'proxy': ['knx_proxy.py', str(cfg['listen_port'])],
-                               'webui': ['knx_webui.py', '8099']}.items():
+            for name, args in commands.items():
+                if name in children and hung(name, children[name], child_started[name]):
+                    log.error('%s stopped responding; restarting it', name)
+                    children[name].kill()
+                    children[name].wait(timeout=5)
+                    try:
+                        record('', 'restart', f'{name} stopped responding and was restarted')
+                    except Exception:
+                        log.exception('Could not record the restart')
                 if name not in children or children[name].poll() is not None:
                     now = time.monotonic()
                     if now < next_spawn.get(name, 0):
@@ -295,7 +346,7 @@ def main():
                     child_env = dict(env)
                     if name == 'webui':
                         child_env['FLAPPY_CONTROL_PID'] = str(os.getpid())
-                    children[name] = subprocess.Popen([sys.executable, str(ROOT / args[0]), *args[1:]], env=child_env)
+                    children[name] = subprocess.Popen([sys.executable, '-m', *args], env=child_env, cwd=APP_DIR)
                     if name == 'proxy':
                         proxy_started = time.monotonic()
                         atomic_write('/run/knx-proxy.pid', str(children[name].pid))
@@ -328,7 +379,10 @@ def main():
                     manual = request['id']
             except (OSError, ValueError, KeyError):
                 pass
-            active = policy.choose(cfg['interfaces'], states, time.monotonic(), cfg['failback_mode'],
+            # After a boot, do not settle on a fallback just because it answered first.
+            waiting = time.monotonic() - started < SETTLE_SECONDS and any(
+                s['healthy'] is None and s['role'] == 'fallback' for s in states.values())
+            active = None if waiting else policy.choose(cfg['interfaces'], states, time.monotonic(), cfg['failback_mode'],
                                    cfg['failback_delay_seconds'], manual)
             backend = tuple(states[active]['endpoint']) if active else None
             if backend != last_backend:
@@ -354,7 +408,7 @@ def main():
             atomic_write(STATUS_FILE, json.dumps(dict(interfaces=list(states.values()), active_id=active,
                           pending_id=policy.pending, revision=cfg['revision'], timestamp=time.time())))
             atomic_write('/run/knx-failover.state', f'state={"ACTIVE" if active else "DEGRADED"}\n'
-                         f'version=4.4.0\nfailback_mode={cfg["failback_mode"]}\ntimestamp={time.time()}\n')
+                         f'version={VERSION}\nfailback_mode={cfg["failback_mode"]}\ntimestamp={time.time()}\n')
             stop.wait(0.5)
     finally:
         stop.set()
